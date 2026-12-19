@@ -102,12 +102,15 @@ type Conn struct {
 	utls utlsConnExtraFields // [UTLS] used for extensive things such as ALPS, PSK, etc
 
 	// input/output
-	in, out   halfConn
-	rawInput  bytes.Buffer // raw input, starting with a record header
-	input     bytes.Reader // application data waiting to be read, from rawInput.Next
-	hand      bytes.Buffer // handshake data waiting to be read
-	buffering bool         // whether records are buffered in sendBuf
-	sendBuf   []byte       // a buffer of records waiting to be sent
+	in, out         halfConn
+	rawInput        bytes.Buffer  // raw input, starting with a record header
+	rawInputErr     error         // read error following the bytes in rawInput
+	readDeadlineSeq atomic.Uint64 // a successful deadline change can supersede a buffered timeout
+	rawInputErrSeq  uint64        // readDeadlineSeq at the time of the read
+	input           bytes.Reader  // application data waiting to be read, from rawInput.Next
+	hand            bytes.Buffer  // handshake data waiting to be read
+	buffering       bool          // whether records are buffered in sendBuf
+	sendBuf         []byte        // a buffer of records waiting to be sent
 
 	// bytesSent counts the bytes of application data sent.
 	// packetsSent counts packets.
@@ -119,8 +122,8 @@ type Conn struct {
 	// handshake, nor deliver application data. Protected by in.Mutex.
 	retryCount int
 
-	// activeCall indicates whether Close has been call in the low bit.
-	// the rest of the bits are the number of goroutines in Conn.Write.
+	// The low bit records a call to Close. The remaining bits count
+	// application writes and TLS replies that Close may need to interrupt.
 	activeCall atomic.Int32
 
 	tmp [16]byte
@@ -144,13 +147,21 @@ func (c *Conn) RemoteAddr() net.Addr {
 // A zero value for t means [Conn.Read] and [Conn.Write] will not time out.
 // After a Write has timed out, the TLS state is corrupt and all future writes will return the same error.
 func (c *Conn) SetDeadline(t time.Time) error {
-	return c.conn.SetDeadline(t)
+	if err := c.conn.SetDeadline(t); err != nil {
+		return err
+	}
+	c.readDeadlineSeq.Add(1)
+	return nil
 }
 
 // SetReadDeadline sets the read deadline on the underlying connection.
 // A zero value for t means [Conn.Read] will not time out.
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	return c.conn.SetReadDeadline(t)
+	if err := c.conn.SetReadDeadline(t); err != nil {
+		return err
+	}
+	c.readDeadlineSeq.Add(1)
+	return nil
 }
 
 // SetWriteDeadline sets the write deadline on the underlying connection.
@@ -809,6 +820,15 @@ func (c *Conn) readFromUntil(r io.Reader, n int) error {
 	if c.rawInput.Len() >= n {
 		return nil
 	}
+	if c.rawInputErr != nil {
+		err := c.rawInputErr
+		c.rawInputErr = nil
+		// Never drop EOF or a permanent error. A timeout can be stale if
+		// Set(Read)Deadline succeeded while we delivered buffered records.
+		if e, ok := err.(net.Error); !ok || !e.Timeout() || !e.Temporary() || c.rawInputErrSeq == c.readDeadlineSeq.Load() {
+			return err
+		}
+	}
 	needs := n - c.rawInput.Len()
 	// There might be extra input waiting on the wire. Make a best effort
 	// attempt to fetch it so that it can be used in (*Conn).Read to
@@ -820,19 +840,24 @@ func (c *Conn) readFromUntil(r io.Reader, n int) error {
 	c.rawInput.Grow(needs + bytes.MinRead)
 	for {
 		buf := c.rawInput.AvailableBuffer()[:c.rawInput.Available()]
+		seq := c.readDeadlineSeq.Load()
 		n, err := r.Read(buf)
 		// This write is just to update the internal state of the
 		// rawInput bytes.Buffer. It cannot fail.
 		c.rawInput.Write(buf[:n])
 		needs -= n
-		if needs <= 0 {
-			if err == io.EOF {
-				err = nil
-			}
-			return err
-		}
 		if err == io.EOF {
-			return io.ErrUnexpectedEOF
+			// readRecordOrCCS turns this back into EOF at a record boundary.
+			err = io.ErrUnexpectedEOF
+		}
+		if needs <= 0 {
+			// A Reader can return data and an error together. Drain complete
+			// records before reporting the error or asking for more bytes.
+			if err != nil {
+				c.rawInputErr = err
+				c.rawInputErrSeq = seq
+			}
+			return nil
 		}
 		if err != nil {
 			return err
@@ -840,8 +865,18 @@ func (c *Conn) readFromUntil(r io.Reader, n int) error {
 	}
 }
 
+// TLS 1.2 no_renegotiation is a local warning. It blocks application
+// writes, but still permits another warning or a clean close_notify.
+func (c *Conn) alertWriteFailed() bool {
+	return c.out.err != nil && !errors.Is(c.out.err, alertNoRenegotiation)
+}
+
 // sendAlertLocked sends a TLS alert message.
 func (c *Conn) sendAlertLocked(err alert) error {
+	if c.closeNotifySent || c.alertWriteFailed() {
+		// Keep the original write failure and report the current read error.
+		return &net.OpError{Op: "local error", Err: err}
+	}
 	if c.quic != nil {
 		return c.out.setErrorLocked(&net.OpError{Op: "local error", Err: err})
 	}
@@ -859,14 +894,37 @@ func (c *Conn) sendAlertLocked(err alert) error {
 		// closeNotify is a special case in that it isn't an error.
 		return writeErr
 	}
+	if err == alertNoRenegotiation && writeErr != nil {
+		c.out.setErrorLocked(writeErr)
+		return &net.OpError{Op: "local error", Err: err}
+	}
 
 	return c.out.setErrorLocked(&net.OpError{Op: "local error", Err: err})
 }
 
+// lockReply registers a TLS reply with Close while holding the write
+// lock. A Read can block on this write even without an application Write.
+// If Close won the race, release the lock without starting any I/O.
+func (c *Conn) lockReply() bool {
+	c.out.Lock()
+	if c.activeCall.Add(2)&1 != 0 {
+		c.unlockReply()
+		return false
+	}
+	return true
+}
+
+func (c *Conn) unlockReply() {
+	c.activeCall.Add(-2)
+	c.out.Unlock()
+}
+
 // sendAlert sends a TLS alert message.
 func (c *Conn) sendAlert(err alert) error {
-	c.out.Lock()
-	defer c.out.Unlock()
+	if !c.lockReply() {
+		return &net.OpError{Op: "local error", Err: err}
+	}
+	defer c.unlockReply()
 	return c.sendAlertLocked(err)
 }
 
@@ -965,6 +1023,9 @@ func (c *Conn) flush() (int, error) {
 
 	n, err := c.conn.Write(c.sendBuf)
 	c.bytesSent += int64(n)
+	if err == nil && n != len(c.sendBuf) {
+		err = io.ErrShortWrite
+	}
 	c.sendBuf = nil
 	c.buffering = false
 	return n, err
@@ -975,6 +1036,29 @@ var outBufPool = sync.Pool{
 	New: func() any {
 		return new([]byte)
 	},
+}
+
+// encodeRecordLocked encodes a single TLS record into the supplied scratch space.
+func (c *Conn) encodeRecordLocked(outBuf []byte, typ recordType, payload []byte) ([]byte, error) {
+	m := len(payload)
+	_, outBuf = sliceForAppend(outBuf[:0], recordHeaderLen)
+	outBuf[0] = byte(typ)
+	vers := c.vers
+	if vers == 0 {
+		// Some TLS servers fail if the record version is
+		// greater than TLS 1.0 for the initial ClientHello.
+		vers = VersionTLS10
+	} else if vers == VersionTLS13 {
+		// TLS 1.3 froze the record layer version to 1.2.
+		// See RFC 8446, Section 5.1.
+		vers = VersionTLS12
+	}
+	outBuf[1] = byte(vers >> 8)
+	outBuf[2] = byte(vers)
+	outBuf[3] = byte(m >> 8)
+	outBuf[4] = byte(m)
+
+	return c.out.encrypt(outBuf, payload, c.config.rand())
 }
 
 // writeRecordLocked writes a TLS record with the given type and payload to the
@@ -1012,32 +1096,21 @@ func (c *Conn) writeRecordLocked(typ recordType, data []byte) (int, error) {
 			m = maxPayload
 		}
 
-		_, outBuf = sliceForAppend(outBuf[:0], recordHeaderLen)
-		outBuf[0] = byte(typ)
-		vers := c.vers
-		if vers == 0 {
-			// Some TLS servers fail if the record version is
-			// greater than TLS 1.0 for the initial ClientHello.
-			vers = VersionTLS10
-		} else if vers == VersionTLS13 {
-			// TLS 1.3 froze the record layer version to 1.2.
-			// See RFC 8446, Section 5.1.
-			vers = VersionTLS12
-		}
-		outBuf[1] = byte(vers >> 8)
-		outBuf[2] = byte(vers)
-		outBuf[3] = byte(m >> 8)
-		outBuf[4] = byte(m)
-
 		var err error
-		outBuf, err = c.out.encrypt(outBuf, data[:m], c.config.rand())
+		outBuf, err = c.encodeRecordLocked(outBuf, typ, data[:m])
 		if err != nil {
 			return n, err
 		}
-		if _, err := c.write(outBuf); err != nil {
+		// A complete record counts even when the write also reports an error.
+		nw, err := c.write(outBuf)
+		if nw == len(outBuf) {
+			n += m
+		} else if err == nil {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
 			return n, err
 		}
-		n += m
 		data = data[m:]
 	}
 
@@ -1112,7 +1185,7 @@ func (c *Conn) readHandshake(transcript transcriptHash) (any, error) {
 
 	n := int(data[1])<<16 | int(data[2])<<8 | int(data[3])
 	if n > maxHandshakeSize {
-		c.sendAlertLocked(alertInternalError)
+		c.sendAlert(alertInternalError)
 		return nil, c.in.setErrorLocked(fmt.Errorf("tls: handshake message of length %d bytes exceeds maximum of %d bytes", n, maxHandshakeSize))
 	}
 	if err := c.readHandshakeBytes(4 + n); err != nil {
@@ -1353,28 +1426,30 @@ func (c *Conn) handleKeyUpdate(keyUpdate *keyUpdateMsg) error {
 		return c.in.setErrorLocked(c.sendAlert(alertInternalError))
 	}
 
-	if keyUpdate.updateRequested {
-		c.out.Lock()
-		defer c.out.Unlock()
+	reply := keyUpdate.updateRequested && c.lockReply()
+	if reply {
+		defer c.unlockReply()
 
-		msg := &keyUpdateMsg{}
-		msgBytes, err := msg.marshal()
-		if err != nil {
-			return err
+		// A previous write failure or half-close doesn't invalidate
+		// incoming records. Never replace the first write error, and
+		// process the peer's update even if the reply fails.
+		if c.out.err == nil && !c.closeNotifySent {
+			msg := &keyUpdateMsg{}
+			msgBytes, err := msg.marshal()
+			if err != nil {
+				return err
+			}
+			if _, err = c.writeRecordLocked(recordTypeHandshake, msgBytes); err != nil {
+				c.out.setErrorLocked(err)
+			} else {
+				newSecret := cipherSuite.nextTrafficSecret(c.out.trafficSecret)
+				c.setWriteTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret)
+			}
 		}
-		_, err = c.writeRecordLocked(recordTypeHandshake, msgBytes)
-		if err != nil {
-			// Surface the error at the next write.
-			c.out.setErrorLocked(err)
-			return nil
-		}
-
-		newSecret := cipherSuite.nextTrafficSecret(c.out.trafficSecret)
-		c.setWriteTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret)
 	}
 
 	newSecret := cipherSuite.nextTrafficSecret(c.in.trafficSecret)
-	if err := c.setReadTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret, keyUpdate.updateRequested); err != nil {
+	if err := c.setReadTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret, reply); err != nil {
 		return err
 	}
 
@@ -1432,7 +1507,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 
 // Close closes the connection.
 func (c *Conn) Close() error {
-	// Interlock with Conn.Write above.
+	// Interlock with Write and TLS replies generated by Read.
 	var x int32
 	for {
 		x = c.activeCall.Load()
@@ -1484,6 +1559,9 @@ func (c *Conn) closeNotify() error {
 	defer c.out.Unlock()
 
 	if !c.closeNotifySent {
+		if c.alertWriteFailed() {
+			return c.out.err
+		}
 		// Set a Write Deadline to prevent possibly blocking forever.
 		c.SetWriteDeadline(time.Now().Add(time.Second * 5))
 		c.closeNotifyErr = c.sendAlertLocked(alertCloseNotify)

@@ -390,9 +390,9 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 		if hs.uconn.ClientHelloID != HelloGolang {
 			keyShareExtFound := false
 			for _, ext := range hs.uconn.Extensions {
-				// new ks seems to be generated either way
 				if ks, ok := ext.(*KeyShareExtension); ok {
-					ks.KeyShares = keyShares(hs.hello.keyShares).ToPublic()
+					// When ECH is accepted, the outer hello still has the original shares.
+					ks.KeyShares = keyShares(hello.keyShares).ToPublic()
 					keyShareExtFound = true
 				}
 			}

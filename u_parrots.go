@@ -18,6 +18,7 @@ import (
 	"math/rand"
 	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/refraction-networking/utls/dicttls"
 )
@@ -3015,6 +3016,9 @@ func utlsIdToSpec(id ClientHelloID) (ClientHelloSpec, error) {
 	}
 }
 
+// Only reuse the storage for the shuffle. Seed each use from crypto/rand.
+var extensionShufflers sync.Pool
+
 // ShuffleChromeTLSExtensions shuffles the extensions in the ClientHelloSpec to avoid ossification.
 // It shuffles every extension except GREASE, padding and pre_shared_key extensions.
 //
@@ -3043,18 +3047,25 @@ func ShuffleChromeTLSExtensions(exts []TLSExtension) []TLSExtension {
 		})
 		fmt.Println("Warning: failed to use a cryptographically secure random number generator. The shuffle can be deterministic.")
 	} else {
-		rand.New(rand.NewSource(randInt64.Int64())).Shuffle(len(exts), func(i, j int) {
+		r, _ := extensionShufflers.Get().(*rand.Rand)
+		if r == nil {
+			r = rand.New(rand.NewSource(randInt64.Int64()))
+		} else {
+			r.Seed(randInt64.Int64())
+		}
+		r.Shuffle(len(exts), func(i, j int) {
 			if skipShuf(i, exts) || skipShuf(j, exts) {
 				return // do not shuffle some of the extensions
 			}
 			exts[i], exts[j] = exts[j], exts[i]
 		})
+		extensionShufflers.Put(r)
 	}
 
 	return exts
 }
 
-func (uconn *UConn) applyPresetByID(id ClientHelloID) (err error) {
+func (uconn *UConn) applyPresetByID(id ClientHelloID, finalBuild bool) (err error) {
 
 	if uconn.clientHelloSpec == nil {
 		var spec ClientHelloSpec
@@ -3074,6 +3085,12 @@ func (uconn *UConn) applyPresetByID(id ClientHelloID) (err error) {
 			if err != nil {
 				return err
 			}
+			// A built-in spec is freshly allocated for this connection.
+			// Only a preliminary build needs to retain an untouched copy
+			// for the subsequent session-aware build.
+			if finalBuild {
+				return uconn.applyOwnedPreset(&spec)
+			}
 		}
 
 		uconn.clientHelloSpec = &spec
@@ -3085,11 +3102,13 @@ func (uconn *UConn) applyPresetByID(id ClientHelloID) (err error) {
 // ApplyPreset should only be used in conjunction with HelloCustom to apply custom specs.
 // The provided ClientHelloSpec is cloned before per-connection handshake state is applied.
 func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
-	var err error
-	p = p.clone()
+	return uconn.applyOwnedPreset(p.clone())
+}
 
-	err = uconn.SetTLSVers(p.TLSVersMin, p.TLSVersMax, p.Extensions)
-	if err != nil {
+// applyOwnedPreset may mutate p and its extensions. It must never receive a
+// caller-owned or reusable spec.
+func (uconn *UConn) applyOwnedPreset(p *ClientHelloSpec) error {
+	if err := uconn.SetTLSVers(p.TLSVersMin, p.TLSVersMax, p.Extensions); err != nil {
 		return err
 	}
 

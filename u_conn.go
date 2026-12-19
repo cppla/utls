@@ -5,7 +5,6 @@
 package tls
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/cipher"
@@ -13,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 	"net"
 	"slices"
 	"strconv"
@@ -40,7 +40,8 @@ type UConn struct {
 
 	greaseSeed [ssl_grease_seed_count]uint16
 
-	omitSNIExtension bool
+	omitSNIExtension      bool
+	deferGREASEECHMarshal bool
 
 	// skipResumptionOnNilExtension is copied from `Config.PreferSkipResumptionOnNilExtension`.
 	//
@@ -64,6 +65,12 @@ type UConn struct {
 func UClient(conn net.Conn, config *Config, clientHelloID ClientHelloID) *UConn {
 	if config == nil {
 		config = &Config{}
+	} else {
+		// Setters and extensions update the connection's config. Keep the
+		// session cache shared but isolate those updates from other clients.
+		config = config.Clone()
+		// A ClientHello without an ALPN override exposes this slice directly.
+		config.NextProtos = slices.Clone(config.NextProtos)
 	}
 	tlsConn := Conn{conn: conn, config: config, isClient: true}
 	handshakeState := PubClientHandshakeState{C: &tlsConn, Hello: &PubClientHelloMsg{}}
@@ -126,7 +133,7 @@ func (uconn *UConn) buildHandshakeState(loadSession bool) error {
 	} else {
 		uAssert(uconn.clientHelloBuildStatus == BuildByUtls || uconn.clientHelloBuildStatus == NotBuilt, "BuildHandshakeState failed: invalid call, client hello has already been built by go-tls")
 		if uconn.clientHelloBuildStatus == NotBuilt {
-			err := uconn.applyPresetByID(uconn.ClientHelloID)
+			err := uconn.applyPresetByID(uconn.ClientHelloID, loadSession)
 			if err != nil {
 				return err
 			}
@@ -135,7 +142,8 @@ func (uconn *UConn) buildHandshakeState(loadSession bool) error {
 			}
 		}
 
-		err := uconn.ApplyConfig()
+		// Marshal only after the session cache has had a chance to supply a PSK.
+		err := uconn.applyConfig(true)
 		if err != nil {
 			return err
 		}
@@ -466,11 +474,27 @@ func (c *UConn) Write(b []byte) (int, error) {
 		}
 	}
 
-	n, err := c.writeRecordLocked(recordTypeApplicationData, b)
+	var n int
+	var err error
+	if c.canBatchRecords(len(b)) {
+		n, err = c.writeBatchedRecordsLocked(b)
+	} else {
+		n, err = c.writeRecordLocked(recordTypeApplicationData, b)
+	}
 	return n + m, c.out.setErrorLocked(err)
 }
 
+// ApplyConfig applies each extension in order. GREASE ECH also refreshes
+// HandshakeState.Hello.Raw when it is applied directly.
 func (uconn *UConn) ApplyConfig() error {
+	return uconn.applyConfig(false)
+}
+
+func (uconn *UConn) applyConfig(deferGREASEECHMarshal bool) error {
+	previous := uconn.deferGREASEECHMarshal
+	uconn.deferGREASEECHMarshal = deferGREASEECHMarshal
+	defer func() { uconn.deferGREASEECHMarshal = previous }()
+
 	for _, ext := range uconn.Extensions {
 		err := ext.writeToUConn(uconn)
 		if err != nil {
@@ -599,81 +623,117 @@ func (uconn *UConn) MarshalClientHello() error {
 // ECH extension present.
 func (uconn *UConn) MarshalClientHelloNoECH() error {
 	hello := uconn.HandshakeState.Hello
+	if len(hello.Random) != 32 || len(hello.SessionId) > 255 || len(hello.CipherSuites) > 65535/2 || len(hello.CompressionMethods) > 255 {
+		return errors.New("utls: invalid ClientHello field length")
+	}
 	headerLength := 2 + 32 + 1 + len(hello.SessionId) +
 		2 + len(hello.CipherSuites)*2 +
 		1 + len(hello.CompressionMethods)
 
+	// Size each extension once. Some Len methods also prepare the contents
+	// to be returned by Read. Padding depends on the size of all other fields.
+	lengths := make([]uint16, len(uconn.Extensions))
 	extensionsLen := 0
-	var paddingExt *UtlsPaddingExtension // reference to padding extension, if present
-	for _, ext := range uconn.Extensions {
-		if pe, ok := ext.(*UtlsPaddingExtension); !ok {
-			// If not padding - just add length of extension to total length
-			extensionsLen += ext.Len()
-		} else {
-			// If padding - process it later
-			if paddingExt == nil {
-				paddingExt = pe
-			} else {
+	padding := -1
+	for i, ext := range uconn.Extensions {
+		if _, ok := ext.(*UtlsPaddingExtension); ok {
+			if padding >= 0 {
 				return errors.New("multiple padding extensions")
 			}
+			padding = i
+			continue
 		}
+		n := ext.Len()
+		if n < 0 || n > 65535-extensionsLen {
+			return errors.New("utls: invalid ClientHello extension length")
+		}
+		lengths[i] = uint16(n)
+		extensionsLen += n
 	}
-
-	if paddingExt != nil {
-		// determine padding extension presence and length
-		paddingExt.Update(headerLength + 4 + extensionsLen + 2)
-		extensionsLen += paddingExt.Len()
+	if padding >= 0 {
+		ext := uconn.Extensions[padding].(*UtlsPaddingExtension)
+		ext.Update(headerLength + 4 + extensionsLen + 2)
+		if ext.WillPad && ext.PaddingLen < 0 {
+			return errors.New("utls: negative ClientHello padding length")
+		}
+		n := ext.Len()
+		if n < 0 || n > 65535-extensionsLen {
+			return errors.New("utls: invalid ClientHello padding length")
+		}
+		lengths[padding] = uint16(n)
+		extensionsLen += n
 	}
 
 	helloLen := headerLength
 	if len(uconn.Extensions) > 0 {
-		helloLen += 2 + extensionsLen // 2 bytes for extensions' length
+		helloLen += 2 + extensionsLen
 	}
 
-	helloBuffer := bytes.Buffer{}
-	bufferedWriter := bufio.NewWriterSize(&helloBuffer, helloLen+4) // 1 byte for tls record type, 3 for length
-	// We use buffered Writer to avoid checking write errors after every Write(): whenever first error happens
-	// Write() will become noop, and error will be accessible via Flush(), which is called once in the end
-
-	binary.Write(bufferedWriter, binary.BigEndian, typeClientHello)
-	helloLenBytes := []byte{byte(helloLen >> 16), byte(helloLen >> 8), byte(helloLen)} // poor man's uint24
-	binary.Write(bufferedWriter, binary.BigEndian, helloLenBytes)
-	binary.Write(bufferedWriter, binary.BigEndian, hello.Vers)
-
-	binary.Write(bufferedWriter, binary.BigEndian, hello.Random)
-
-	binary.Write(bufferedWriter, binary.BigEndian, uint8(len(hello.SessionId)))
-	binary.Write(bufferedWriter, binary.BigEndian, hello.SessionId)
-
-	binary.Write(bufferedWriter, binary.BigEndian, uint16(len(hello.CipherSuites)<<1))
+	// Encode straight into a new, exactly sized message. In particular,
+	// don't overwrite a previous Raw held by a caller or a handshake retry.
+	raw := make([]byte, 0, 4+helloLen)
+	raw = append(raw, typeClientHello, byte(helloLen>>16), byte(helloLen>>8), byte(helloLen))
+	raw = binary.BigEndian.AppendUint16(raw, hello.Vers)
+	raw = append(raw, hello.Random...)
+	raw = append(raw, byte(len(hello.SessionId)))
+	raw = append(raw, hello.SessionId...)
+	raw = binary.BigEndian.AppendUint16(raw, uint16(2*len(hello.CipherSuites)))
 	for _, suite := range hello.CipherSuites {
-		binary.Write(bufferedWriter, binary.BigEndian, suite)
+		raw = binary.BigEndian.AppendUint16(raw, suite)
 	}
-
-	binary.Write(bufferedWriter, binary.BigEndian, uint8(len(hello.CompressionMethods)))
-	binary.Write(bufferedWriter, binary.BigEndian, hello.CompressionMethods)
-
+	raw = append(raw, byte(len(hello.CompressionMethods)))
+	raw = append(raw, hello.CompressionMethods...)
 	if len(uconn.Extensions) > 0 {
-		binary.Write(bufferedWriter, binary.BigEndian, uint16(extensionsLen))
-		for _, ext := range uconn.Extensions {
-			if _, err := bufferedWriter.ReadFrom(ext); err != nil {
+		raw = binary.BigEndian.AppendUint16(raw, uint16(extensionsLen))
+		for i, ext := range uconn.Extensions {
+			end := len(raw) + int(lengths[i])
+			if err := readHelloExtension(ext, raw[len(raw):end:end]); err != nil {
 				return err
 			}
+			raw = raw[:end]
 		}
 	}
-
-	err := bufferedWriter.Flush()
-	if err != nil {
-		return err
-	}
-
-	if helloBuffer.Len() != 4+helloLen {
-		return errors.New("utls: unexpected ClientHello length. Expected: " + strconv.Itoa(4+helloLen) +
-			". Got: " + strconv.Itoa(helloBuffer.Len()))
-	}
-
-	hello.Raw = helloBuffer.Bytes()
+	hello.Raw = raw
 	return nil
+}
+
+// readHelloExtension enforces the advertised length, including for an
+// omitted extension whose Read can still return a configuration error.
+func readHelloExtension(ext TLSExtension, dst []byte) error {
+	empty := 0
+	var extra []byte
+	for {
+		p := dst
+		if len(p) == 0 {
+			// A custom Reader can return its last bytes and EOF separately.
+			if extra == nil {
+				extra = make([]byte, 1)
+			}
+			p = extra
+		}
+		n, err := ext.Read(p)
+		if n < 0 || n > len(dst) {
+			return errors.New("utls: extension exceeded its declared length")
+		}
+		dst = dst[n:]
+		if err == io.EOF {
+			if len(dst) != 0 {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			empty++
+			if empty >= 100 { // same no-progress limit as bufio.Writer.ReadFrom
+				return io.ErrNoProgress
+			}
+		} else {
+			empty = 0
+		}
+	}
 }
 
 // get current state of cipher and encrypt zeros to get keystream

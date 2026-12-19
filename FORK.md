@@ -26,6 +26,29 @@ compatibility, Go TLS security backports, and upstream handshake fixes.
   `ApplyPreset`. A server can select any offered group, including P-256 or
   P-384 after X25519. The code and regression tests come from
   [upstream commit 360383f](https://github.com/refraction-networking/utls/commit/360383f893fbe954ff12a701b87295406abbc156).
+- Preserve distinct slice views in reusable presets and copy scalar slices
+  in bulk. A final build can consume a fresh built-in preset directly.
+  Public `ApplyPreset` still clones the caller's extensions. Every shuffle
+  draws a new seed even when the generator storage is reused.
+- Marshal the regular ClientHello into a single owned message, checking
+  declared lengths and handling partial extension reads. A failed encoding
+  leaves the previous raw message intact.
+- Isolate client config changes made by setters and extensions. Connections
+  share the configured session cache. User-defined value extensions can
+  contain private fields and slices.
+- Apply GREASE ECH once during a build, after session lookup. Direct calls to
+  `ApplyConfig` still refresh the raw message. A retry after ECH acceptance
+  follows the active ClientHello's updated key shares.
+- Deliver complete records before reporting a trailing read error. A
+  successful read deadline change supersedes a buffered timeout. A failed
+  or half-closed write side can still process incoming records.
+- Once a TLS 1.3 UClient on a plain TCP socket has reached the record size
+  threshold, combine up to four encoded records from one write of at least
+  32 KiB. Negotiated HTTP/2 also batches writes just over 16 KiB, including
+  a full-size DATA payload and its header. Count only complete records
+  after a partial write. A first large write can begin batching within
+  the call after sending warm-up records individually. Wrapped transports
+  and QUIC retain their own paths.
 
 No cipher or certificate-verification policy is weakened. These corrections do
 not prove browser equivalence, passive indistinguishability, or new H3 session

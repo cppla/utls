@@ -276,7 +276,8 @@ func TestUTLSPSKResumptionWithHelloRetryRequest(t *testing.T) {
 	}
 }
 
-func TestUTLSHelloGolangECHResumption(t *testing.T) {
+func newUTLSTestECHConfigs(t *testing.T) (*Config, *Config) {
+	t.Helper()
 	echKey, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -306,11 +307,55 @@ func TestUTLSHelloGolangECHResumption(t *testing.T) {
 	})
 	clientConfig := testConfigClient.Clone()
 	clientConfig.EncryptedClientHelloConfigList = builder.BytesOrPanic()
-	clientConfig.ClientSessionCache = NewLRUClientSessionCache(1)
 	serverConfig := testConfigServer.Clone()
 	serverConfig.EncryptedClientHelloKeys = []EncryptedClientHelloKey{{
 		Config: echConfig, PrivateKey: echKey.Bytes(), SendAsRetry: true,
 	}}
+	return clientConfig, serverConfig
+}
+
+func TestUTLSCustomECHHelloRetryRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		group CurveID
+		retry bool
+	}{
+		{"X25519", X25519, false},
+		{"P256", CurveP256, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientConfig, serverConfig := newUTLSTestECHConfigs(t)
+			serverConfig.CurvePreferences = []CurveID{tc.group}
+
+			// Only X25519 has a usable share in the first ClientHello.
+			// The P-256 server must request a new one after accepting ECH.
+			preset := keyShareTestSpec([]KeyShare{{Group: X25519}}, []CurveID{X25519, CurveP256})
+			preset.Extensions = append(preset.Extensions, BoringGREASEECH())
+			ss, cs, err := testUtlsHandshake(t, clientConfig, serverConfig, preset)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cs.VerifiedChains) == 0 {
+				t.Fatal("missing verified server certificate chain")
+			}
+			for side, state := range map[string]ConnectionState{"client": cs, "server": ss} {
+				if !state.HandshakeComplete || state.Version != VersionTLS13 {
+					t.Errorf("%s: handshake complete=%v, version=%#x", side, state.HandshakeComplete, state.Version)
+				}
+				if !state.ECHAccepted || state.ServerName != clientConfig.ServerName {
+					t.Errorf("%s: ECH accepted=%v, server name=%q, want true and %q", side, state.ECHAccepted, state.ServerName, clientConfig.ServerName)
+				}
+				if state.CurveID != tc.group || state.HelloRetryRequest != tc.retry {
+					t.Errorf("%s: group=%v HRR=%v, want group=%v HRR=%v", side, state.CurveID, state.HelloRetryRequest, tc.group, tc.retry)
+				}
+			}
+		})
+	}
+}
+
+func TestUTLSHelloGolangECHResumption(t *testing.T) {
+	clientConfig, serverConfig := newUTLSTestECHConfigs(t)
+	clientConfig.ClientSessionCache = NewLRUClientSessionCache(1)
 
 	for _, resume := range []bool{false, true} {
 		clientConn, serverConn := localPipe(t)

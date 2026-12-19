@@ -887,6 +887,10 @@ func TestDowngradeCanaryUTLS(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			// testDowngradeCanary uses the shared handshake helper. Restore
+			// its preset even when a short run skips the rest of this case.
+			previous := spec
+			t.Cleanup(func() { spec = previous })
 			spec = test.spec
 			if err := testDowngradeCanary(t, VersionTLS13, VersionTLS12); err == nil {
 				t.Errorf("downgrade from TLS 1.3 to TLS 1.2 was not detected")
@@ -906,7 +910,6 @@ func TestDowngradeCanaryUTLS(t *testing.T) {
 			if err := testDowngradeCanary(t, VersionTLS12, VersionTLS10); err == nil {
 				t.Errorf("downgrade from TLS 1.2 to TLS 1.0 was not detected")
 			}
-			spec = nil
 		})
 
 	}

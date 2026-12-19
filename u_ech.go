@@ -184,10 +184,11 @@ func (g *GREASEEncryptedClientHelloExtension) randomizePayload(encodedHelloInner
 }
 
 // writeToUConn implements TLSExtension.
-//
-// For ECH extensions, writeToUConn simply points the ech field in UConn to the extension.
 func (g *GREASEEncryptedClientHelloExtension) writeToUConn(uconn *UConn) error {
 	uconn.ech = g
+	if uconn.deferGREASEECHMarshal {
+		return nil
+	}
 	return uconn.MarshalClientHelloNoECH()
 }
 
