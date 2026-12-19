@@ -1,11 +1,13 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+## Supported versions
 
-We will only maintain one branch which is the master branch. Unless otherwise requested, no security patches will be applied to older Major/Minor versions. 
+Security fixes for cppla/utls target `main`. Older releases receive fixes
+only by explicit arrangement.
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-For a vulnerability of low to no severity, which causing no threats to security, you may report it openly to us by [opening an issue](https://github.com/refraction-networking/utls/issues/new)
-
-If the vulnerability you are reporting inflicts some security impact, please [do so privately](https://github.com/refraction-networking/utls/security/advisories/new).
+Please report security-sensitive issues privately to the cppla/utls maintainer.
+Keep sensitive details out of [public issues](https://github.com/cppla/utls/issues).
+For issues that also affect refraction-networking/utls, follow the
+[original project's private reporting process](https://github.com/refraction-networking/utls/security/advisories/new).
