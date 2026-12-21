@@ -3,6 +3,7 @@ package tls
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"testing"
@@ -17,11 +18,12 @@ type expiringRecordConn struct {
 	prefix  []byte
 	rest    *bytes.Reader
 	expired bool
+	timeout error
 }
 
 func (c *expiringRecordConn) Read(p []byte) (int, error) {
 	if c.expired {
-		return 0, os.ErrDeadlineExceeded
+		return 0, c.timeout
 	}
 	if len(c.prefix) == 0 {
 		return c.rest.Read(p)
@@ -30,7 +32,7 @@ func (c *expiringRecordConn) Read(p []byte) (int, error) {
 	c.prefix = c.prefix[n:]
 	if len(c.prefix) == 0 {
 		c.expired = true
-		return n, os.ErrDeadlineExceeded
+		return n, c.timeout
 	}
 	return n, nil
 }
@@ -51,18 +53,30 @@ func (c *expiringRecordConn) SetDeadline(d time.Time) error {
 	return nil
 }
 
+// A transport can implement the net.Conn deadline contract without providing
+// the deprecated Temporary method.
+type wrappedReadDeadline struct{}
+
+func (wrappedReadDeadline) Error() string     { return "read deadline exceeded" }
+func (wrappedReadDeadline) Timeout() bool     { return true }
+func (wrappedReadDeadline) Is(err error) bool { return err == os.ErrDeadlineExceeded }
+
 func TestUClientReadDeadlineResetAfterData(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		trailing   int
 		readBefore bool
 		resetBoth  bool
+		timeout    error
 	}{
-		{"record boundary", 0, false, false},
-		{"record boundary SetDeadline", 0, false, true},
-		{"partial header", 2, true, false},
-		{"partial payload", recordHeaderLen + 1, true, true},
-		{"partial payload reset before read", recordHeaderLen + 1, false, false},
+		{"record boundary", 0, false, false, os.ErrDeadlineExceeded},
+		{"record boundary SetDeadline", 0, false, true, os.ErrDeadlineExceeded},
+		{"partial header", 2, true, false, os.ErrDeadlineExceeded},
+		{"partial payload", recordHeaderLen + 1, true, true, os.ErrDeadlineExceeded},
+		{"partial payload reset before read", recordHeaderLen + 1, false, false, os.ErrDeadlineExceeded},
+		{"wrapped reset before read", 0, false, false, wrappedReadDeadline{}},
+		{"wrapped header", 2, true, false, fmt.Errorf("transport: %w", os.ErrDeadlineExceeded)},
+		{"wrapped payload", recordHeaderLen + 1, true, true, wrappedReadDeadline{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, s := newBulkPair(t, VersionTLS13, false)
@@ -80,6 +94,7 @@ func TestUClientReadDeadlineResetAfterData(t *testing.T) {
 			writeRecord("second")
 			r := &expiringRecordConn{
 				Conn: c.conn, prefix: wire.Bytes()[:cut], rest: bytes.NewReader(wire.Bytes()[cut:]),
+				timeout: tc.timeout,
 			}
 			c.conn = r
 			readRecord := func(want string) {
@@ -109,5 +124,17 @@ func TestUClientReadDeadlineResetAfterData(t *testing.T) {
 			}
 			readRecord("second")
 		})
+	}
+}
+
+func TestReadDeadlineResetKeepsPermanentError(t *testing.T) {
+	// A nested transport may already have marked a timeout permanent.
+	// Its caller's deadline change cannot make that transport usable again.
+	timeout := &permanentError{err: os.ErrDeadlineExceeded.(net.Error)}
+	err := fmt.Errorf("inner connection: %w", timeout)
+	c := &Conn{rawInputErr: err}
+	c.readDeadlineSeq.Add(1)
+	if got := c.readFromUntil(bytes.NewReader([]byte{1}), 1); got != err {
+		t.Fatalf("lost permanent error: %v", got)
 	}
 }

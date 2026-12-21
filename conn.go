@@ -17,6 +17,7 @@ import (
 	"hash"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -598,12 +599,30 @@ func (c *Conn) newRecordHeaderError(conn net.Conn, msg string) (err RecordHeader
 	return err
 }
 
+type recordReadMode uint8
+
+const (
+	readAnyRecord recordReadMode = iota
+	readExpectedCCS
+	readBufferedAlerts
+)
+
+// Keep explicit permanent errors permanent, including those from another TLS
+// layer. A deadline error from a wrapped net.Conn need not implement net.Error.
+func readErrorStatus(err error) (temporary, timeout bool) {
+	if e, ok := errors.AsType[net.Error](err); ok {
+		return e.Temporary(), e.Timeout()
+	}
+	deadline := errors.Is(err, os.ErrDeadlineExceeded)
+	return deadline, deadline
+}
+
 func (c *Conn) readRecord() error {
-	return c.readRecordOrCCS(false)
+	return c.readRecordOrCCS(readAnyRecord)
 }
 
 func (c *Conn) readChangeCipherSpec() error {
-	return c.readRecordOrCCS(true)
+	return c.readRecordOrCCS(readExpectedCCS)
 }
 
 // readRecordOrCCS reads one or more TLS records from the connection and
@@ -616,11 +635,21 @@ func (c *Conn) readChangeCipherSpec() error {
 //   - c.in.changeCipherSpec is called
 //   - an error is returned
 //
-// After the handshake one and only one of the following will happen:
+// In readBufferedAlerts mode, return nil once there are no more complete
+// buffered alerts. Otherwise, after the handshake one of the following happens:
 //   - c.hand grows
 //   - c.input is set
 //   - an error is returned
-func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
+func (c *Conn) readRecordOrCCS(mode recordReadMode) error {
+	if mode == readBufferedAlerts {
+		// Check again after each ignored warning, before any transport read.
+		b := c.rawInput.Bytes()
+		if len(b) < recordHeaderLen || recordType(b[0]) != recordTypeAlert ||
+			len(b)-recordHeaderLen < int(b[3])<<8|int(b[4]) {
+			return nil
+		}
+	}
+	expectChangeCipherSpec := mode == readExpectedCCS
 	if c.in.err != nil {
 		return c.in.err
 	}
@@ -644,7 +673,7 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 		if err == io.ErrUnexpectedEOF && c.rawInput.Len() == 0 {
 			err = io.EOF
 		}
-		if e, ok := err.(net.Error); !ok || !e.Temporary() {
+		if temporary, _ := readErrorStatus(err); !temporary {
 			c.in.setErrorLocked(err)
 		}
 		return err
@@ -689,7 +718,7 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 		return c.in.setErrorLocked(c.newRecordHeaderError(nil, msg))
 	}
 	if err := c.readFromUntil(c.conn, recordHeaderLen+n); err != nil {
-		if e, ok := err.(net.Error); !ok || !e.Temporary() {
+		if temporary, _ := readErrorStatus(err); !temporary {
 			c.in.setErrorLocked(err)
 		}
 		return err
@@ -742,14 +771,14 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 			// handshake (e.g. BoringSSL, NSS, Rustls).
 			if alert(data[1]) == alertUserCanceled {
 				// Like TLS 1.2 alertLevelWarning alerts, we drop the record and retry.
-				return c.retryReadRecord(expectChangeCipherSpec)
+				return c.retryReadRecord(mode)
 			}
 			return c.in.setErrorLocked(&net.OpError{Op: "remote error", Err: alert(data[1])})
 		}
 		switch data[0] {
 		case alertLevelWarning:
 			// Drop the record on the floor and retry.
-			return c.retryReadRecord(expectChangeCipherSpec)
+			return c.retryReadRecord(mode)
 		case alertLevelError:
 			return c.in.setErrorLocked(&net.OpError{Op: "remote error", Err: alert(data[1])})
 		default:
@@ -770,7 +799,7 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 		// c.vers is still unset. That's not useful though and suspicious if the
 		// server then selects a lower protocol version, so don't allow that.
 		if c.vers == VersionTLS13 && !handshakeComplete {
-			return c.retryReadRecord(expectChangeCipherSpec)
+			return c.retryReadRecord(mode)
 		}
 		if !expectChangeCipherSpec {
 			return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
@@ -786,7 +815,7 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 		// Some OpenSSL servers send empty records in order to randomize the
 		// CBC IV. Ignore a limited number of empty records.
 		if len(data) == 0 {
-			return c.retryReadRecord(expectChangeCipherSpec)
+			return c.retryReadRecord(mode)
 		}
 		// Note that data is owned by c.rawInput, following the Next call above,
 		// to avoid copying the plaintext. This is safe because c.rawInput is
@@ -805,13 +834,13 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 
 // retryReadRecord recurs into readRecordOrCCS to drop a non-advancing record, like
 // a warning alert, empty application_data, or a change_cipher_spec in TLS 1.3.
-func (c *Conn) retryReadRecord(expectChangeCipherSpec bool) error {
+func (c *Conn) retryReadRecord(mode recordReadMode) error {
 	c.retryCount++
 	if c.retryCount > maxUselessRecords {
 		c.sendAlert(alertUnexpectedMessage)
 		return c.in.setErrorLocked(errors.New("tls: too many ignored records"))
 	}
-	return c.readRecordOrCCS(expectChangeCipherSpec)
+	return c.readRecordOrCCS(mode)
 }
 
 // readFromUntil reads from r into c.rawInput until c.rawInput contains
@@ -825,7 +854,7 @@ func (c *Conn) readFromUntil(r io.Reader, n int) error {
 		c.rawInputErr = nil
 		// Never drop EOF or a permanent error. A timeout can be stale if
 		// Set(Read)Deadline succeeded while we delivered buffered records.
-		if e, ok := err.(net.Error); !ok || !e.Timeout() || !e.Temporary() || c.rawInputErrSeq == c.readDeadlineSeq.Load() {
+		if temporary, timeout := readErrorStatus(err); !temporary || !timeout || c.rawInputErrSeq == c.readDeadlineSeq.Load() {
 			return err
 		}
 	}
@@ -1486,22 +1515,17 @@ func (c *Conn) Read(b []byte) (int, error) {
 		}
 	}
 
+	return c.readApplicationData(b)
+}
+
+// readApplicationData copies pending plaintext with c.in locked. Report EOF
+// alongside the last bytes when possible so HTTP does not reuse a closed
+// connection. Never wait for more input to complete a trailing alert.
+func (c *Conn) readApplicationData(b []byte) (int, error) {
 	n, _ := c.input.Read(b)
-
-	// If a close-notify alert is waiting, read it so that we can return (n,
-	// EOF) instead of (n, nil), to signal to the HTTP response reading
-	// goroutine that the connection is now closed. This eliminates a race
-	// where the HTTP response reading goroutine would otherwise not observe
-	// the EOF until its next read, by which time a client goroutine might
-	// have already tried to reuse the HTTP connection for a new request.
-	// See https://golang.org/cl/76400046 and https://golang.org/issue/3514
-	if n != 0 && c.input.Len() == 0 && c.rawInput.Len() > 0 &&
-		recordType(c.rawInput.Bytes()[0]) == recordTypeAlert {
-		if err := c.readRecord(); err != nil {
-			return n, err // will be io.EOF on closeNotify
-		}
+	if n > 0 && c.input.Len() == 0 && c.rawInput.Len() >= recordHeaderLen {
+		return n, c.readRecordOrCCS(readBufferedAlerts)
 	}
-
 	return n, nil
 }
 

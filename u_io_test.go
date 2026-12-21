@@ -130,3 +130,61 @@ func TestBufferedRecordShortWrite(t *testing.T) {
 		t.Fatalf("flush: %d, %v, want 3, %v", n, err, io.ErrShortWrite)
 	}
 }
+
+// Read may return the last application bytes with EOF if close_notify is
+// buffered. Never make another transport read just to finish the alert.
+func TestReadBufferedAlert(t *testing.T) {
+	for _, client := range []string{"Conn", "UConn"} {
+		for _, tc := range []struct {
+			name    string
+			warning bool
+			prefix  int // -1 includes the entire close_notify record.
+		}{
+			{"first byte", false, 1},
+			{"header", false, recordHeaderLen},
+			{"partial payload", false, recordHeaderLen + 1},
+			{"complete", false, -1},
+			{"warning only", true, 0},
+			{"warning and partial close", true, 1},
+			{"warning and complete close", true, -1},
+		} {
+			t.Run(client+"/"+tc.name, func(t *testing.T) {
+				c, s := newBulkPair(t, VersionTLS12, false)
+				checkBulkWrite(t, c, s, 1)
+				var wire bytes.Buffer
+				s.conn = &changeImplConn{Conn: s.conn, writeFunc: wire.Write}
+				if _, err := s.Write([]byte("ready")); err != nil {
+					t.Fatal(err)
+				}
+				if tc.warning {
+					if err := s.sendAlert(alertNoRenegotiation); !errors.Is(err, alertNoRenegotiation) {
+						t.Fatal(err)
+					}
+				}
+				cut := wire.Len() + tc.prefix
+				if err := s.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				var wantErr error
+				if tc.prefix < 0 {
+					cut, wantErr = wire.Len(), io.EOF
+				}
+				r := &finalReadConn{Conn: c.conn, data: wire.Bytes()[:cut]}
+				c.conn = r
+				var reader io.Reader = c
+				if client == "Conn" {
+					reader = c.Conn
+				}
+				var buf [16]byte
+				n, err := reader.Read(buf[:])
+				if string(buf[:n]) != "ready" || err != wantErr || len(r.data) != 0 {
+					t.Fatalf("read %q, %v, remaining %d; want ready, %v, 0", buf[:n], err, len(r.data), wantErr)
+				}
+				r.data = wire.Bytes()[cut:]
+				if n, err := reader.Read(buf[:]); n != 0 || err != io.EOF {
+					t.Fatalf("after close_notify: %d, %v", n, err)
+				}
+			})
+		}
+	}
+}
