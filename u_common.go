@@ -183,15 +183,16 @@ const (
 )
 
 type ClientHelloSpec struct {
-	CipherSuites       []uint16       // nil => default
+	CipherSuites       []uint16       // nil keeps the suites selected by Config. A non-nil list replaces them.
 	CompressionMethods []uint8        // nil => no compression
 	Extensions         []TLSExtension // nil => no extensions
 
 	TLSVersMin uint16 // [1.0-1.3] default: parse from .Extensions, if SupportedVersions ext is not present => 1.0
 	TLSVersMax uint16 // [1.2-1.3] default: parse from .Extensions, if SupportedVersions ext is not present => 1.2
 
-	// GreaseStyle: currently only random
-	// sessionID may or may not depend on ticket; nil => random
+	// GetSessionID selects the session ID when loading a non-empty TLS 1.2
+	// ticket. It receives a copy of the ticket. Otherwise the ID is random
+	// for TCP and absent for QUIC.
 	GetSessionID func(ticket []byte) [32]byte
 
 	// TLSFingerprintLink string // ?? link to tlsfingerprint.io for informational purposes

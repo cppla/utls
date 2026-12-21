@@ -3174,8 +3174,10 @@ func (uconn *UConn) applyOwnedPreset(p *ClientHelloSpec) error {
 		uconn.greaseSeed[ssl_grease_extension2] ^= 0x1010
 	}
 
-	hello.CipherSuites = make([]uint16, len(p.CipherSuites))
-	copy(hello.CipherSuites, p.CipherSuites)
+	// A nil list keeps the version-specific defaults from makeClientHelloForApplyPreset.
+	if p.CipherSuites != nil {
+		hello.CipherSuites = p.CipherSuites
+	}
 	for i := range hello.CipherSuites {
 		if isGREASEUint16(hello.CipherSuites[i]) { // just in case the user set a GREASE value instead of unGREASEd
 			hello.CipherSuites[i] = getBoringGREASEValue(uconn.greaseSeed[:], ssl_grease_cipher)
@@ -3357,6 +3359,7 @@ func (uconn *UConn) applyOwnedPreset(p *ClientHelloSpec) error {
 	if err != nil {
 		return err
 	}
+	uconn.sessionController.getSessionID = p.GetSessionID
 
 	return nil
 }

@@ -1,6 +1,7 @@
 package tls
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -32,6 +33,7 @@ const PskExtAllSet sessionControllerState = 4
 type sessionController struct {
 	// sessionTicketExt logically owns the session ticket extension
 	sessionTicketExt ISessionTicketExtension
+	getSessionID     func(ticket []byte) [32]byte
 
 	// pskExtension logically owns the psk extension
 	pskExtension PreSharedKeyExtension
@@ -188,8 +190,13 @@ func (s *sessionController) initPskExt(session *SessionState, earlySecret *tls13
 // setSessionTicketToUConn write the ticket states from the session ticket extension to the client hello and handshake state.
 func (s *sessionController) setSessionTicketToUConn() {
 	uAssert(s.sessionTicketExt != nil && s.state == SessionTicketExtInitialized, "tls: setSessionTicketExt failed: invalid state")
-	s.uconnRef.HandshakeState.Session = s.sessionTicketExt.GetSession()
-	s.uconnRef.HandshakeState.Hello.SessionTicket = s.sessionTicketExt.GetTicket()
+	hs := &s.uconnRef.HandshakeState
+	hs.Session = s.sessionTicketExt.GetSession()
+	hs.Hello.SessionTicket = s.sessionTicketExt.GetTicket()
+	if s.getSessionID != nil && s.uconnRef.quic == nil && len(hs.Hello.SessionTicket) != 0 {
+		id := s.getSessionID(bytes.Clone(hs.Hello.SessionTicket))
+		hs.Hello.SessionId = id[:]
+	}
 	s.state = SessionTicketExtAllSet
 }
 
