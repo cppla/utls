@@ -60,6 +60,14 @@ compatibility, Go TLS security backports, and upstream handshake fixes.
 - Deliver complete records before reporting a trailing read error. A
   successful read deadline change supersedes a buffered timeout. A failed
   or half-closed write side can still process incoming records.
+- Deliver pending plaintext without waiting for a fragmented TLS 1.2
+  close notification. Complete buffered alerts still allow Read to return
+  data and EOF together. Resetting a read deadline also works with wrapped
+  deadline errors.
+- A nil preset cipher list preserves the configured defaults. Keep signature
+  and certificate signature lists separate. Generate a single random session
+  ID for a TCP preset and honor its GetSessionID callback when loading a
+  non-empty TLS 1.2 ticket. QUIC sends no session ID.
 - Once a TLS 1.3 UClient on a plain TCP socket has reached the record size
   threshold, combine up to four encoded records from one write of at least
   32 KiB. Negotiated HTTP/2 also batches writes just over 16 KiB, including
@@ -98,9 +106,27 @@ transport parameters are unchanged.
 
 ## Testing and maintenance
 
-Run `go mod verify`, `go build ./...`, `go test -count=1 ./...` and
-`go test -race -count=1 ./...`. Check changes against HTTP/2 and HTTP/3
-consumers, including cancellation, resumption and shutdown.
+CI builds and tests with Go 1.27.2 and 1.27.5. Run the local checks with
+
+```sh
+go mod verify
+go build -mod=readonly ./...
+go vet -mod=readonly ./...
+external='^(TestRealResumption|TestVerifyHostname)$'
+go test -count=1 -skip "$external" ./...
+go test -race -count=1 -skip "$external" ./...
+```
+
+The two external tests contact Google and Yahoo. Run them separately with
+`go test -count=1 -timeout=2m -run "$external" .` or dispatch the Go workflow
+manually. Use `go test -run '^$' -bench '^BenchmarkUClientHello' -benchmem .`
+to compare built-in and custom presets, empty session caches and verified handshakes.
+
+Run `sh scripts/test-consumer.sh ../moto -race -count=1 ./controller` to
+test a sibling module against this checkout. The script uses the consumer's
+dependency versions, changes the uTLS replacement in a temporary module file
+and verifies the selected directory. CI uses a pinned Moto revision to exercise
+HTTP/2 and HTTP/3, including cancellation, connection reuse and shutdown.
 
 Upgrading Go leaves the TLS source in this repository unchanged. Review
 Go TLS and original uTLS advisories alongside changes here. See the

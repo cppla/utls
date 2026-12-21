@@ -166,3 +166,41 @@ func TestPresetSessionIDEntropy(t *testing.T) {
 		})
 	}
 }
+
+// Compare the built-in path and a freshly constructed custom preset with the
+// same empty session cache. Both builds omit the empty PSK from the wire.
+func BenchmarkUClientHelloWithCache(b *testing.B) {
+	for _, id := range []ClientHelloID{HelloChrome_133, HelloChrome_155} {
+		b.Run(id.Str(), func(b *testing.B) {
+			cfg := testConfigClient.Clone()
+			cfg.ClientSessionCache = NewLRUClientSessionCache(1)
+			cfg.OmitEmptyPsk = true
+			cfg.AlwaysIncludePSK = true
+			b.Run("Builtin", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					c := UClient(nil, cfg, id)
+					if err := c.BuildHandshakeState(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run("Custom", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					c := UClient(nil, cfg, HelloCustom)
+					spec, err := UTLSIdToSpec(id)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if err := c.ApplyPreset(&spec); err != nil {
+						b.Fatal(err)
+					}
+					if err := c.BuildHandshakeState(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
+	}
+}

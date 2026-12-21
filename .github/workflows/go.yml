@@ -1,16 +1,18 @@
-# This workflow will build a golang project
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-go
-
-name: "Go"
+name: Go
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
   pull_request:
-    branches: ["main"]
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  GOTOOLCHAIN: local
+  EXTERNAL_TESTS: '^(TestRealResumption|TestVerifyHostname)$'
 
 jobs:
   build:
@@ -18,22 +20,62 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ["ubuntu-latest", "windows-latest", "macos-latest"]
-        go: ["1.27.2"]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        go: ['1.27.2', '1.27.5']
     runs-on: ${{ matrix.os }}
-    env:
-      GOTOOLCHAIN: local
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: go.sum
       - run: go version
-      - name: Build
-        run: go build -v ./...
-      - name: Test
-        run: go test -v ./... -count=1 -timeout=5m
+      - run: go mod verify
+      - run: go build -mod=readonly ./...
+      - run: go vet -mod=readonly ./...
+      - name: Local tests
+        run: go test -mod=readonly -count=1 -timeout=5m -skip '${{ env.EXTERNAL_TESTS }}' ./...
       - name: Race regression
         if: runner.os == 'Linux'
-        run: go test -race ./... -count=1 -timeout=5m
+        run: go test -mod=readonly -race -count=1 -timeout=5m -skip '${{ env.EXTERNAL_TESTS }}' ./...
+
+  consumer:
+    name: Moto HTTP/2 and HTTP/3
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: utls
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cppla/moto
+          ref: 6bd46d2d71f32364d90caad1f059d32dc70f73f9
+          path: moto
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: moto/go.sum
+      - name: Run with Moto's dependencies and this uTLS checkout
+        run: >-
+          sh utls/scripts/test-consumer.sh moto -race -count=1 -timeout=5m
+          -run '^Test(HTTP2TLS|HTTP2BrowserProfile|HTTP2ConnectCloseWrite|HTTP3Chrome|HTTPConnectIntegrationH3FailureFallsBackToH2)'
+          ./controller
+
+  external:
+    name: External hostname and resumption checks
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.5'
+      - run: go test -mod=readonly -count=1 -timeout=2m -run '${{ env.EXTERNAL_TESTS }}' .
