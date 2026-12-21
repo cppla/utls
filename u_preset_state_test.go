@@ -134,3 +134,35 @@ func TestPresetGetSessionID(t *testing.T) {
 		t.Fatalf("resumed = %v, GetSessionID calls = %d, expected one call and the original ticket", second.ConnectionState().DidResume, calls)
 	}
 }
+
+func TestPresetSessionIDEntropy(t *testing.T) {
+	// This minimal preset needs only the random, one session ID and the
+	// extension seeds. QUIC omits the session ID entirely.
+	for _, transport := range []string{"TCP", "QUIC"} {
+		t.Run(transport, func(t *testing.T) {
+			idSize := 32
+			if transport == "QUIC" {
+				idSize = 0
+			}
+			source := &incrementingSource{}
+			cfg := testConfigClient.Clone()
+			cfg.Rand = source
+			var c *UConn
+			if transport == "QUIC" {
+				c = UQUICClient(&QUICConfig{TLSConfig: cfg}, HelloCustom).conn
+			} else {
+				c = UClient(nil, cfg, HelloCustom)
+			}
+			spec := &ClientHelloSpec{TLSVersMin: VersionTLS13, TLSVersMax: VersionTLS13}
+			if err := c.ApplyPreset(spec); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(c.HandshakeState.Hello.SessionId); got != idSize {
+				t.Fatalf("session ID length = %d, want %d", got, idSize)
+			}
+			if want := 32 + idSize + 2*ssl_grease_seed_count; int(source.next) != want {
+				t.Fatalf("read %d random bytes, want %d", source.next, want)
+			}
+		})
+	}
+}
